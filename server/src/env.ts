@@ -10,6 +10,8 @@ type Env = {
   ADMIN_PHONE: string;
   ADMIN_WEB_LOGIN: string;
   ADMIN_WEB_PASSWORD: string;
+  SUPER_ADMIN_LOGIN: string | null;
+  SUPER_ADMIN_PASSWORD: string | null;
   JWT_SECRET: string;
   ORDERS_GROUP_CHAT_ID: string;
   GEMINI_API_KEY: string | null;
@@ -56,6 +58,12 @@ function loadEnv(): Env {
   const adminIds = process.env.ADMIN_TELEGRAM_ID!.split(',').map((s) => s.trim()).filter(Boolean);
   if (adminIds.some((id) => !/^\d+$/.test(id))) problems.push('ADMIN_TELEGRAM_ID faqat raqamlardan iborat bo\'lishi kerak');
   if (!/^-?\d+$/.test(process.env.ORDERS_GROUP_CHAT_ID!.trim())) problems.push('ORDERS_GROUP_CHAT_ID raqam bo\'lishi kerak (masalan -100...)');
+  // Yashirin super admin (ixtiyoriy): ikkalasi ham berilishi yoki ikkalasi ham bo'sh bo'lishi kerak
+  const saLogin = (process.env.SUPER_ADMIN_LOGIN || '').trim();
+  const saPassword = process.env.SUPER_ADMIN_PASSWORD || '';
+  if (!!saLogin !== !!saPassword) problems.push('SUPER_ADMIN_LOGIN va SUPER_ADMIN_PASSWORD birga berilishi kerak (yoki ikkalasi ham bo\'sh)');
+  if (saPassword && saPassword.length < 8) problems.push('SUPER_ADMIN_PASSWORD kamida 8 belgi bo\'lishi kerak');
+  if (saLogin && saLogin === process.env.ADMIN_WEB_LOGIN!.trim()) problems.push('SUPER_ADMIN_LOGIN oddiy ADMIN_WEB_LOGIN dan farqli bo\'lishi kerak');
   if (problems.length) {
     console.error(`\n[XATO] Environment o'zgaruvchilarida xato:\n${problems.map((p) => '  - ' + p).join('\n')}\n`);
     process.exit(1);
@@ -72,6 +80,9 @@ function loadEnv(): Env {
     ADMIN_PHONE: (process.env.ADMIN_PHONE || '').trim(),
     ADMIN_WEB_LOGIN: process.env.ADMIN_WEB_LOGIN!.trim(),
     ADMIN_WEB_PASSWORD: process.env.ADMIN_WEB_PASSWORD!,
+    // Yashirin super admin: faqat env'da yashaydi, DB'ga yozilmaydi, kirish/chiqish izsiz
+    SUPER_ADMIN_LOGIN: saLogin || null,
+    SUPER_ADMIN_PASSWORD: saPassword || null,
     JWT_SECRET: process.env.JWT_SECRET!,
     ORDERS_GROUP_CHAT_ID: process.env.ORDERS_GROUP_CHAT_ID!.trim(),
     GEMINI_API_KEY: process.env.GEMINI_API_KEY?.trim() || null,

