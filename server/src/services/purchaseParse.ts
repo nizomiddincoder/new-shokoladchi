@@ -89,13 +89,24 @@ export function parseUnit(raw: string): Unit | null | undefined {
 
 // ---------------------------------------------------------------- fayl
 
-type PCol = 'code' | 'name' | 'qty' | 'unit' | 'cost' | 'sell' | 'supplier' | 'date';
+type PCol = 'code' | 'name' | 'qty' | 'unit' | 'cost' | 'sell' | 'supplier' | 'date' | 'category' | 'stock';
+
+/**
+ * purchase  — "Ҳарид" (kirim): miqdor ustuni "Ҳарид сони", qoldiq OSHADI (increment).
+ * inventory — "Қолдиқ" (ostatka): miqdor ustuni "Қолдиқ", qoldiq shu songa TENGLANADI (set).
+ */
+export type SheetKind = 'purchase' | 'inventory';
 
 export type PurchaseRow = {
   row: number;
   code: string;
   name: string;
+  /** Ҳарид faylida — kirim soni; ostatka faylida 0 */
   qty: number;
+  /** Ostatka faylidagi hozirgi qoldiq (balans); Ҳarid faylida null */
+  stock: number | null;
+  /** Гуруҳи/kategoriya ustuni (bo'lsa) */
+  category: string;
   unit: Unit | null | undefined;
   unitRaw: string;
   cost: number | null;
@@ -140,53 +151,84 @@ function detectColumns(ws: ExcelJS.Worksheet, hdr: number[]) {
     };
     set('name', /maxsulot nomi|tovar nomi|naimenovanie|nazvanie|^nomi$|\bnomi\b/.test(all));
     set('qty', /xarid soni|kirim soni|\bsoni\b|miqdori?\b|kolichestvo|kol vo/.test(all));
+    // Qoldiq / ostatka (joriy balans) — "Ҳарид сони" dan farqli
+    set('stock', /\bqoldiq\b|\bqoldik\b|\bqolgan\b|ostatka|ostatok|nalichie/.test(all));
     set('unit', /olchov|birlik|birligi|edinitsa|ed izm/.test(all));
     set('sell', /sotish narxi?|sotuv narxi?|tsena prodaj|prodajnaya|chakana/.test(last));
     set('cost', /tannarx|sebestoimost|kirim narxi?|zakup/.test(last));
     set('code', /\bkodi?\b|shtrix|barkod|barcode|artikul/.test(all));
+    // Гуруҳи / turkum / kategoriya
+    set('category', /\bguruxi?\b|\bguruh\b|turkum|kategoriya|kateg|\bgruppa\b|\bcategory\b/.test(all));
     set('supplier', /etkazuvchi|taminotchi|postavshik|supplier/.test(all));
     set('date', /\bsana\b|\bdata\b|date/.test(all));
   }
   return colOf;
 }
 
-/** Fayl kassa dasturining "Ҳарид" (kirim) hisobotimi? */
-export function isPurchaseSheet(ws: ExcelJS.Worksheet): boolean {
+/**
+ * Fayl kassa dasturining hisobotimi va qaysi turda?
+ *  - 'purchase'  — "Ҳарид сони" (kirim) ustuni bor
+ *  - 'inventory' — "Ҳарид сони" yo'q, lekin "Қолдиқ" (ostatka) ustuni bor
+ * Ikkalasida ham "Маҳсулот номи" va "Сотиш нарҳи" bo'lishi shart. Aks holda — null.
+ */
+export function detectKassaSheet(ws: ExcelJS.Worksheet): SheetKind | null {
   const colOf = detectColumns(ws, headerRows(ws));
-  return colOf.name != null && colOf.qty != null && colOf.sell != null;
+  if (colOf.name == null || colOf.sell == null) return null;
+  if (colOf.qty != null) return 'purchase';
+  if (colOf.stock != null) return 'inventory';
+  return null;
 }
 
-export function parsePurchaseSheet(ws: ExcelJS.Worksheet): PurchaseSheet {
+/** Eski nom (moslik uchun): faqat "Ҳарид" faylini tekshiradi */
+export function isPurchaseSheet(ws: ExcelJS.Worksheet): boolean {
+  return detectKassaSheet(ws) === 'purchase';
+}
+
+export function parsePurchaseSheet(ws: ExcelJS.Worksheet, kind: SheetKind = 'purchase'): PurchaseSheet {
   const hdr = headerRows(ws);
   const colOf = detectColumns(ws, hdr);
-  if (colOf.name == null || colOf.qty == null || colOf.sell == null) {
-    throw new Error('Kirim faylida "Маҳсулот номи", "Ҳарид сони" va "Сотиш нарҳи" ustunlari topilmadi');
+  const qtyCol: PCol = kind === 'inventory' ? 'stock' : 'qty';
+  if (colOf.name == null || colOf[qtyCol] == null || colOf.sell == null) {
+    throw new Error(
+      kind === 'inventory'
+        ? 'Faylda "Маҳсулот номи", "Қолдиқ" va "Сотиш нарҳи" ustunlari topilmadi'
+        : 'Kirim faylida "Маҳсулот номи", "Ҳарид сони" va "Сотиш нарҳи" ustunlari topilmadi',
+    );
   }
   const out: PurchaseSheet = { rows: [], errors: [] };
   const start = (hdr[hdr.length - 1] ?? 0) + 1;
   const lastRow = ws.lastRow?.number ?? 0;
   if (lastRow - start > 5000) throw new Error("Bir martada ko'pi bilan 5000 ta qator yuklash mumkin");
+  const qtyLabel = kind === 'inventory' ? 'Қолдиқ' : 'Ҳарид сони';
 
   for (let r = start; r <= lastRow; r++) {
     const row = ws.getRow(r);
     const get = (k: PCol) => (colOf[k] == null ? '' : cellText(row.getCell(colOf[k]!).value));
     const name = cleanName(get('name'));
-    const qtyRaw = get('qty');
-    if (!name && !qtyRaw) continue; // bo'sh yoki "Jami" qatori
+    const amountRaw = get(qtyCol);
+    if (!name && !amountRaw) continue; // bo'sh yoki "Jami" qatori
     if (!name) continue;
     if (/^(jami|итого|всего|жами)\b/i.test(name)) continue;
-    const qty = parseAmount(qtyRaw);
+    const amount = parseAmount(amountRaw);
     const sell = parseAmount(get('sell'));
-    if (qty == null || qty <= 0) {
-      out.errors.push({ row: r, message: `${name}: Ҳарид сони noto'g'ri ("${qtyRaw}")` });
+    // Ҳarid: miqdor > 0 bo'lishi shart. Ostatka: qoldiq raqam bo'lsa bas (0 yoki manfiy — 0 ga tenglanadi,
+    // chunki kassada minusga tushgan mahsulot "savdoda 0 ta bor" degani).
+    const invalid = kind === 'inventory' ? amount == null : amount == null || amount <= 0;
+    if (invalid) {
+      out.errors.push({ row: r, message: `${name}: ${qtyLabel} noto'g'ri ("${amountRaw}")` });
       continue;
     }
+    const num = kind === 'inventory' && amount! < 0 ? 0 : amount!;
+    const value = Math.round(num * 1000) / 1000;
     const supplier = cleanName(get('supplier'));
+    const catRaw = cleanName(get('category'));
     out.rows.push({
       row: r,
       code: get('code').replace(/\s+/g, ''),
       name,
-      qty: Math.round(qty * 1000) / 1000,
+      qty: kind === 'inventory' ? 0 : value,
+      stock: kind === 'inventory' ? value : null,
+      category: /^[-–—]+$/.test(catRaw) ? '' : catRaw,
       unit: parseUnit(get('unit')),
       unitRaw: get('unit'),
       cost: parseAmount(get('cost')),

@@ -14,7 +14,7 @@ import { money, nameOf, qty, unitLabel } from '../shared/format';
 import { AdminPage, TableWrap, useAdminEnv, useIsMobile } from './common';
 
 type ImportResult = {
-  kind?: 'template' | 'purchase';
+  kind?: 'template' | 'purchase' | 'inventory';
   created: number;
   updated: number;
   unchanged: number;
@@ -75,6 +75,7 @@ function ExcelImportModal({ open, onClose, onDownload }: { open: boolean; onClos
       {result ? (
         <div className="space-y-3">
           {result.kind === 'purchase' && <p className="text-[14px] font-bold">{t('admin.importPurchaseTitle')}</p>}
+          {result.kind === 'inventory' && <p className="text-[14px] font-bold">{t('admin.importInventoryTitle')}</p>}
           <div className="grid grid-cols-3 gap-2 text-center">
             <div className="rounded-xl bg-success-soft p-3">
               <div className="text-[22px] font-extrabold text-success">{result.created}</div>
@@ -89,9 +90,9 @@ function ExcelImportModal({ open, onClose, onDownload }: { open: boolean; onClos
               <div className="text-[12px] font-semibold text-muted">{t('admin.importErrors')}</div>
             </div>
           </div>
-          {result.kind === 'purchase' && (
+          {(result.kind === 'purchase' || result.kind === 'inventory') && (
             <ul className="space-y-0.5 text-[13px] text-muted">
-              <li>{t('admin.importRowsApplied', { count: result.rowsApplied ?? 0 })}</li>
+              <li>{t(result.kind === 'inventory' ? 'admin.importStockApplied' : 'admin.importRowsApplied', { count: result.rowsApplied ?? 0 })}</li>
               {!!result.priceChanged && <li>{t('admin.importPriceChanged', { count: result.priceChanged })}</li>}
               {!!result.rowsSkipped && <li className="font-semibold text-ink">{t('admin.importRowsSkipped', { count: result.rowsSkipped })}</li>}
             </ul>

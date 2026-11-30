@@ -7,7 +7,7 @@ import type { Actor } from '../lib/auth';
 import { guessCategoryIcon } from '../lib/categoryIcon';
 import { enqueueCategoryImage } from './ai';
 import { enqueueTranslation } from './translate';
-import { isPurchaseSheet } from './purchaseParse';
+import { detectKassaSheet } from './purchaseParse';
 import { importPurchase } from './purchaseImport';
 
 /**
@@ -151,8 +151,9 @@ export async function buildProductsWorkbook() {
     '10. Eski narx: joriy narxdan katta bo\'lsa chegirma sifatida ko\'rsatiladi.',
     '11. Faol: Ha — mijozlarga ko\'rinadi, Yo\'q — yashirin.',
     '12. Rasmlarni import qilib bo\'lmaydi — ularni mahsulot sahifasida qo\'shing.',
-    '13. Shtrix-kod: kassa dasturidagi kod. Kassa dasturining kirim (Ҳарид) faylini ham shu tugma orqali yuklash mumkin —',
-    '    mahsulotlar shtrix-kod yoki nomi bo\'yicha topiladi, qoldiq qo\'shiladi, sotish narxi yangilanadi, yangilari avtomatik yaratiladi.',
+    '13. Shtrix-kod: kassa dasturidagi kod. Kassa dasturining kirim (Ҳарид) yoki qoldiq (ostatka) faylini ham shu tugma orqali yuklash mumkin —',
+    '    mahsulotlar shtrix-kod yoki nomi bo\'yicha topiladi, yangilari avtomatik yaratiladi, sotish narxi yangilanadi.',
+    '    Kirim faylida qoldiq qo\'shiladi; qoldiq (ostatka) faylida esa ombordagi qoldiq aniq fayldagi songa tenglanadi.',
   ].forEach((line, i) => {
     const cell = help.getCell(i + 1, 1);
     cell.value = line;
@@ -167,8 +168,8 @@ export async function buildProductsWorkbook() {
 // ======================= IMPORT =======================
 
 export type ImportResult = {
-  /** template — shu dasturning shabloni, purchase — kassa dasturining kirim (Ҳарид) fayli */
-  kind?: 'template' | 'purchase';
+  /** template — shu dasturning shabloni, purchase — kassa kirim (Ҳарид), inventory — kassa qoldiq (ostatka) fayli */
+  kind?: 'template' | 'purchase' | 'inventory';
   created: number;
   updated: number;
   unchanged: number;
@@ -225,9 +226,14 @@ export async function importProducts(buffer: Buffer, actor: Actor): Promise<Impo
   } catch {
     throw new Error("Faylni o'qib bo'lmadi. Faqat .xlsx formatidagi Excel fayl yuklang");
   }
-  // Kassa dasturining kirim (Ҳарид) fayli — o'zimiz moslashtiramiz
-  const purchaseWs = wb.worksheets.find((w) => w.state !== 'hidden' && isPurchaseSheet(w));
-  if (purchaseWs && !wb.getWorksheet('Mahsulotlar')) return importPurchase(purchaseWs, actor);
+  // Kassa dasturining fayli (Ҳarid/kirim yoki Qoldiq/ostatka) — o'zimiz moslashtiramiz
+  if (!wb.getWorksheet('Mahsulotlar')) {
+    for (const w of wb.worksheets) {
+      if (w.state === 'hidden') continue;
+      const kind = detectKassaSheet(w);
+      if (kind) return importPurchase(w, actor, kind);
+    }
+  }
 
   const ws = wb.getWorksheet('Mahsulotlar') ?? wb.worksheets.find((w) => w.state !== 'hidden');
   if (!ws) throw new Error('Excel faylda varaq topilmadi');

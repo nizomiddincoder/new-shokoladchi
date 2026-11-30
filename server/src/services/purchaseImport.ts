@@ -6,10 +6,15 @@ import { logger } from '../logger';
 import { round3, toNum } from '../lib/format';
 import { audit } from '../lib/audit';
 import type { Actor } from '../lib/auth';
-import { geminiClient, withTimeout } from './ai';
+import { guessCategoryIcon } from '../lib/categoryIcon';
+import { enqueueCategoryImage, geminiClient, withTimeout } from './ai';
 import { enqueueTranslation } from './translate';
-import { CategoryGuesser, parsePurchaseSheet, productKey, type CategoryRef, type PurchaseRow } from './purchaseParse';
+import { CategoryGuesser, parsePurchaseSheet, productKey, type CategoryRef, type PurchaseRow, type SheetKind } from './purchaseParse';
 import type { ImportResult } from './productExcel';
+
+/** Kategoriya nomini solishtirish kaliti (Гуруҳи ustuni uchun) */
+const normCatName = (s: string) =>
+  s.toLowerCase().replace(/[‘’ʻʼ`]/g, "'").replace(/\s+/g, ' ').trim();
 
 /**
  * Kassa dasturining "Ҳарид" (kirim) faylini import qilish.
@@ -75,10 +80,10 @@ async function aiCategories(names: string[], categories: CategoryRef[]): Promise
   }
 }
 
-export async function importPurchase(ws: ExcelJS.Worksheet, actor: Actor): Promise<ImportResult> {
-  const sheet = parsePurchaseSheet(ws);
+export async function importPurchase(ws: ExcelJS.Worksheet, actor: Actor, mode: SheetKind = 'purchase'): Promise<ImportResult> {
+  const sheet = parsePurchaseSheet(ws, mode);
   const result: ImportResult = {
-    kind: 'purchase',
+    kind: mode,
     created: 0,
     updated: 0,
     unchanged: 0,
@@ -89,16 +94,41 @@ export async function importPurchase(ws: ExcelJS.Worksheet, actor: Actor): Promi
     priceChanged: 0,
     newProducts: [],
   };
-  if (!sheet.rows.length) throw new Error('Kirim faylida mahsulot qatorlari topilmadi');
+  if (!sheet.rows.length) throw new Error(mode === 'inventory' ? 'Faylda mahsulot qatorlari topilmadi' : 'Kirim faylida mahsulot qatorlari topilmadi');
 
-  const [products, categories] = await Promise.all([
+  const [products, catRows] = await Promise.all([
     prisma.product.findMany({
       select: { id: true, nameUz: true, nameRu: true, barcode: true, categoryId: true, unit: true, price: true, oldPrice: true, stock: true, isActive: true },
       orderBy: { id: 'asc' },
     }),
     prisma.category.findMany({ orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }], select: { id: true, nameUz: true, nameRu: true } }),
   ]);
+  // O'zgartirilishi mumkin bo'lgan ro'yxat (Гуруҳи bo'yicha yangi kategoriya qo'shilishi mumkin)
+  const categories: CategoryRef[] = catRows.map((c) => ({ id: c.id, nameUz: c.nameUz, nameRu: c.nameRu }));
   if (!categories.length) throw new Error("Avval kamida bitta kategoriya yarating");
+
+  // Гуруҳи ustunidan kategoriyani topish yoki yaratish
+  const catByName = new Map<string, CategoryRef>();
+  for (const c of categories) {
+    catByName.set(normCatName(c.nameUz), c);
+    if (c.nameRu) catByName.set(normCatName(c.nameRu), c);
+  }
+  const findOrCreateCat = async (name: string): Promise<CategoryRef> => {
+    const key = normCatName(name);
+    const found = catByName.get(key);
+    if (found) return found;
+    const c = await prisma.category.create({
+      data: { nameUz: name.slice(0, 100), nameRu: name.slice(0, 100), iconName: guessCategoryIcon(name) },
+    });
+    const ref: CategoryRef = { id: c.id, nameUz: c.nameUz, nameRu: c.nameRu };
+    catByName.set(key, ref);
+    categories.push(ref);
+    result.categoriesCreated.push(c.nameUz);
+    enqueueTranslation('category', c.id);
+    await enqueueCategoryImage(c.id);
+    await audit(actor, 'category.create', 'Category', c.id, null, { nameUz: c.nameUz, source: mode });
+    return ref;
+  };
 
   // Bir nechta mos kelsa — faolini / qoldig'i borini afzal ko'ramiz
   const better = (a: ProductLite | undefined, b: ProductLite) =>
@@ -139,6 +169,15 @@ export async function importPurchase(ws: ExcelJS.Worksheet, actor: Actor): Promi
       continue;
     }
     newByName.set(nameK, g);
+    // Гуруҳи ustunida kategoriya ko'rsatilgan bo'lsa — o'shani ishlatamiz (taxmin qilmaymiz)
+    const catName = g.rows.map((r) => r.category).find((c) => c);
+    if (catName) {
+      const cat = await findOrCreateCat(catName);
+      g.category = cat;
+      g.sure = true;
+      guesser.learn(g.name, cat.id);
+      continue;
+    }
     const guess = guesser.guess(g.name);
     if (!guess) continue;
     g.category = guess.category;
@@ -167,7 +206,76 @@ export async function importPurchase(ws: ExcelJS.Worksheet, actor: Actor): Promi
 
       let p = g.product;
       if (p && unit && unit !== p.unit) {
-        throw new Error(`${g.name}: faylda "${UNIT_UZ[unit]}", do'konda "${UNIT_UZ[p.unit]}" — birlik mos emas, qoldiq qo'shilmadi`);
+        throw new Error(`${g.name}: faylda "${UNIT_UZ[unit]}", do'konda "${UNIT_UZ[p.unit]}" — birlik mos emas, qoldiq o'zgartirilmadi`);
+      }
+
+      // ===== OSTATKA (Қолдиқ) rejimi: qoldiqni fayldagi songa TENGLASHTIRAMIZ =====
+      if (mode === 'inventory') {
+        const target = round3(g.rows.reduce((s, r) => s + (r.stock ?? 0), 0));
+        if (!p) {
+          if (sell == null || sell <= 0) throw new Error(`${g.name}: sotish narxi yo'q — yangi mahsulot qo'shilmadi`);
+          if (!g.category) throw new Error(`${g.name}: kategoriya aniqlanmadi`);
+          const u: Unit = unit ?? 'PIECE';
+          const step = defaultStep(u);
+          const created = await prisma.product.create({
+            data: {
+              nameUz: g.name.slice(0, 200),
+              nameRu: g.name.slice(0, 200),
+              categoryId: g.category.id,
+              barcode: g.code || null,
+              price: Math.round(sell),
+              unit: u,
+              step: round3(step),
+              minQty: round3(step),
+              stock: target,
+              isActive: true,
+              createdById: actor.userId,
+              updatedById: actor.userId,
+            },
+            select: { id: true, nameUz: true, nameRu: true, barcode: true, categoryId: true, unit: true, price: true, oldPrice: true, stock: true, isActive: true },
+          });
+          if (target > 0) {
+            await prisma.stockMovement.create({
+              data: { productId: created.id, type: 'IN', qty: target, stockAfter: target, note: 'Ostatka import', userId: actor.userId, actorLabel: actor.label },
+            });
+          }
+          translateIds.push(created.id);
+          result.created++;
+          result.newProducts!.push({ name: created.nameUz, category: g.category.nameUz });
+          await audit(actor, 'product.create', 'Product', created.id, null, { nameUz: created.nameUz, price: created.price, stock: target, source: 'ostatka' });
+          if (g.code) byCode.set(g.code, created);
+          continue;
+        }
+
+        const prod = p;
+        const data: Prisma.ProductUncheckedUpdateInput = {};
+        if (sell != null && sell > 0 && Math.round(sell) !== prod.price) {
+          data.price = Math.round(sell);
+          if (prod.oldPrice != null && prod.oldPrice <= Math.round(sell)) data.oldPrice = null;
+          result.priceChanged!++;
+        }
+        if (g.code && !prod.barcode && !byCode.has(g.code)) data.barcode = g.code;
+        const cur = toNum(prod.stock);
+        const delta = round3(target - cur);
+        if (!prod.isActive && target > 0) data.isActive = true;
+        if (delta !== 0) data.stock = target;
+        if (Object.keys(data).length) {
+          await prisma.$transaction(async (tx) => {
+            await tx.product.update({ where: { id: prod.id }, data: { ...data, updatedById: actor.userId } });
+            if (delta !== 0) {
+              await tx.stockMovement.create({
+                data: { productId: prod.id, type: 'ADJUST', qty: delta, stockAfter: target, note: 'Ostatka import', userId: actor.userId, actorLabel: actor.label },
+              });
+            }
+          });
+          await audit(actor, 'product.update', 'Product', prod.id, { price: prod.price, stock: cur, isActive: prod.isActive }, { ...data, source: 'ostatka' });
+          if (delta !== 0) result.rowsApplied!++;
+          result.updated++;
+        } else {
+          result.unchanged++;
+        }
+        if (g.code) byCode.set(g.code, prod);
+        continue;
       }
 
       // Avval yuklangan qatorlarni aniqlaymiz (sana + miqdor + mahsulot)
@@ -264,7 +372,7 @@ export async function importPurchase(ws: ExcelJS.Worksheet, actor: Actor): Promi
   for (const id of translateIds) enqueueTranslation('product', id);
   result.errors.sort((a, b) => a.row - b.row);
   await audit(actor, 'product.import', 'Product', null, null, {
-    kind: 'purchase',
+    kind: mode,
     created: result.created,
     updated: result.updated,
     rowsApplied: result.rowsApplied,

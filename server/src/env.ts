@@ -58,12 +58,22 @@ function loadEnv(): Env {
   const adminIds = process.env.ADMIN_TELEGRAM_ID!.split(',').map((s) => s.trim()).filter(Boolean);
   if (adminIds.some((id) => !/^\d+$/.test(id))) problems.push('ADMIN_TELEGRAM_ID faqat raqamlardan iborat bo\'lishi kerak');
   if (!/^-?\d+$/.test(process.env.ORDERS_GROUP_CHAT_ID!.trim())) problems.push('ORDERS_GROUP_CHAT_ID raqam bo\'lishi kerak (masalan -100...)');
-  // Yashirin super admin (ixtiyoriy): ikkalasi ham berilishi yoki ikkalasi ham bo'sh bo'lishi kerak
-  const saLogin = (process.env.SUPER_ADMIN_LOGIN || '').trim();
-  const saPassword = process.env.SUPER_ADMIN_PASSWORD || '';
-  if (!!saLogin !== !!saPassword) problems.push('SUPER_ADMIN_LOGIN va SUPER_ADMIN_PASSWORD birga berilishi kerak (yoki ikkalasi ham bo\'sh)');
-  if (saPassword && saPassword.length < 8) problems.push('SUPER_ADMIN_PASSWORD kamida 8 belgi bo\'lishi kerak');
-  if (saLogin && saLogin === process.env.ADMIN_WEB_LOGIN!.trim()) problems.push('SUPER_ADMIN_LOGIN oddiy ADMIN_WEB_LOGIN dan farqli bo\'lishi kerak');
+  // Yashirin super admin (ixtiyoriy). MUHIM: noto'g'ri bo'lsa ham dastur to'xtamaydi —
+  // faqat super admin o'chadi, qolgan hammasi avvalgidek ishlaydi.
+  let saLogin = (process.env.SUPER_ADMIN_LOGIN || '').trim();
+  let saPassword = process.env.SUPER_ADMIN_PASSWORD || '';
+  if (saLogin || saPassword) {
+    const saWarn: string[] = [];
+    if (!saLogin || !saPassword) saWarn.push('ikkalasi (SUPER_ADMIN_LOGIN va SUPER_ADMIN_PASSWORD) ham berilishi kerak');
+    if (saPassword && saPassword.length < 8) saWarn.push('SUPER_ADMIN_PASSWORD kamida 8 belgi bo\'lishi kerak');
+    if (saLogin && saLogin === process.env.ADMIN_WEB_LOGIN!.trim()) saWarn.push('SUPER_ADMIN_LOGIN oddiy ADMIN_WEB_LOGIN dan farqli bo\'lishi kerak');
+    if (saWarn.length) {
+      // eslint-disable-next-line no-console
+      console.warn(`\n[OGOHLANTIRISH] Yashirin super admin o'chirildi (dastur ishlayveradi):\n${saWarn.map((p) => '  - ' + p).join('\n')}\n`);
+      saLogin = '';
+      saPassword = '';
+    }
+  }
   if (problems.length) {
     console.error(`\n[XATO] Environment o'zgaruvchilarida xato:\n${problems.map((p) => '  - ' + p).join('\n')}\n`);
     process.exit(1);
